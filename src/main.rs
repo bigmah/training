@@ -19,6 +19,7 @@ const VOCAB: usize = 27; // '.' (start/end of a name) is 0, 'a'..='z' are 1..=26
 const CONTEXT: usize = 3; // how many characters the model sees
 const EMBED: usize = 10; // numbers used to describe one character
 const HIDDEN: usize = 200;
+const LAYERS: usize = 2; // how many hidden layers
 const BATCH: usize = 512;
 const STEPS: usize = 10_000;
 const MAX_LR: f64 = 5e-3;
@@ -85,15 +86,19 @@ impl<B: Backend> Dataset<B> {
 #[derive(Module, Debug)]
 struct Mlp<B: Backend> {
     embedding: Embedding<B>,
-    hidden: Linear<B>,
+    hidden: Vec<Linear<B>>,
     output: Linear<B>,
 }
 
 impl<B: Backend> Mlp<B> {
     fn new(device: &B::Device) -> Self {
+        let mut hidden = vec![LinearConfig::new(CONTEXT * EMBED, HIDDEN).init(device)];
+        for _ in 1..LAYERS {
+            hidden.push(LinearConfig::new(HIDDEN, HIDDEN).init(device));
+        }
         Self {
             embedding: EmbeddingConfig::new(VOCAB, EMBED).init(device),
-            hidden: LinearConfig::new(CONTEXT * EMBED, HIDDEN).init(device),
+            hidden,
             output: LinearConfig::new(HIDDEN, VOCAB).init(device),
         }
     }
@@ -101,8 +106,10 @@ impl<B: Backend> Mlp<B> {
     /// Returns one unnormalised score (logit) per possible next character.
     fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         let x = self.embedding.forward(x); // [batch, CONTEXT, EMBED]
-        let x = x.flatten::<2>(1, 2); // [batch, CONTEXT * EMBED]
-        let x = self.hidden.forward(x).tanh(); // [batch, HIDDEN]
+        let mut x = x.flatten::<2>(1, 2); // [batch, CONTEXT * EMBED]
+        for layer in &self.hidden {
+            x = layer.forward(x).tanh(); // [batch, HIDDEN]
+        }
         self.output.forward(x) // [batch, VOCAB]
     }
 
