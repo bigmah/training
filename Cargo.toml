@@ -1,0 +1,12 @@
+[package]
+name = "makemore-mlp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+burn = { version = "0.21", default-features = false, features = ["std", "autodiff", "wgpu", "metal"] }
+rand = "0.9"
+
+# Burn is very slow unoptimised, so build dependencies optimised even in debug.
+[profile.dev.package."*"]
+opt-level = 3
