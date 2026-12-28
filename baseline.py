@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["torch", "transformers[torch]", "numpy"]
 # ///
-"""A small GPT-2 from Hugging Face Transformers, as a baseline for src/resnet.rs.
+"""A small GPT-2 from Hugging Face Transformers, as a baseline for src/mlp.rs.
 
 Same text, split, sequence length, batch size and number of steps, and random weights
 to start from (nothing pretrained). Run it with: uv run baseline.py
@@ -48,7 +48,7 @@ class RandomWindows(Dataset):
 class ScoringWindows(Dataset):
     """Overlapping windows where only the second half is scored.
 
-    Like the ResNet, score each character with at least 64 characters of context.
+    Score each character with at least 64 characters of context.
     """
 
     def __init__(self, ids):

@@ -1,7 +1,6 @@
 use crate::{
     dataset::{Dataset, Vocab},
     mlp::Mlp,
-    resnet::{self, ResNet},
 };
 use burn::{
     backend::{Autodiff, Metal},
@@ -24,72 +23,32 @@ const STEPS: usize = 1;
 const MAX_LR: f64 = 5e-3;
 const MIN_LR: f64 = 1e-4;
 
-const MLP_CONTEXT: usize = 8;
+const CONTEXT: usize = 8;
+const BATCH: usize = 512;
+const EVAL_BATCH: usize = 16_384;
 
-#[derive(Module, Debug)]
-enum Model<B: Backend> {
-    Mlp(Mlp<B>),
-    ResNet(ResNet<B>),
-}
-
-impl<B: Backend> Model<B> {
-    // Input length, training batch size, evaluation batch size.
-    fn batches(&self) -> (usize, usize, usize) {
-        match self {
-            Self::Mlp(_) => (MLP_CONTEXT, 512, 16384),
-            Self::ResNet(_) => (128, 32, 64),
+impl<B: Backend> Mlp<B> {
+    fn loss(&self, ids: &[i32], starts: &[usize], device: &B::Device) -> Tensor<B, 1> {
+        // Each window predicts the single character immediately after it.
+        let mut inputs = Vec::with_capacity(starts.len() * CONTEXT);
+        let mut targets = Vec::with_capacity(starts.len());
+        for &start in starts {
+            inputs.extend_from_slice(&ids[start..start + CONTEXT]);
+            targets.push(ids[start + CONTEXT]);
         }
-    }
-
-    // Logits for a suffix of the input: one position for MLP, all for ResNet.
-    fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        match self {
-            Self::Mlp(m) => m.forward(x).unsqueeze_dim(1),
-            Self::ResNet(m) => m.forward(x),
-        }
-    }
-
-    fn loss(
-        &self,
-        ids: &[i32],
-        starts: &[usize],
-        positions: usize,
-        device: &B::Device,
-    ) -> Tensor<B, 1> {
-        let (seq, _, _) = self.batches();
-        let gather = |offset: usize, width: usize| {
-            let values: Vec<i32> = starts
-                .iter()
-                .flat_map(|s| &ids[s + offset..s + offset + width])
-                .copied()
-                .collect();
-            Tensor::<B, 1, Int>::from_ints(values.as_slice(), device)
-        };
-        let x = gather(0, seq).reshape([starts.len(), seq]);
-        let logits = self.forward(x);
-        let n = logits.dims()[1];
-        let logits = logits.narrow(1, n - positions, positions);
-        let targets = gather(seq + 1 - positions, positions);
+        let x = Tensor::<B, 1, Int>::from_ints(inputs.as_slice(), device)
+            .reshape([starts.len(), CONTEXT]);
+        let y = Tensor::from_ints(targets.as_slice(), device);
         CrossEntropyLossConfig::new()
             .init(device)
-            .forward(logits.flatten::<2>(0, 1), targets)
+            .forward(self.forward(x), y)
     }
 
     fn text_loss(&self, ids: &[i32], device: &B::Device) -> f32 {
-        let (seq, _, batch_size) = self.batches();
-        // Score only the second half of ResNet windows after warming up.
-        let stride = match self {
-            Self::Mlp(_) => 1,
-            Self::ResNet(_) => seq / 2,
-        };
-        let starts: Vec<_> = (0..ids.len() - seq).step_by(stride).collect();
+        let starts: Vec<_> = (0..ids.len() - CONTEXT).collect();
         let mut total = 0.0;
-        for batch in starts.chunks(batch_size) {
-            total += self
-                .loss(ids, batch, stride, device)
-                .into_scalar()
-                .elem::<f32>()
-                * batch.len() as f32;
+        for batch in starts.chunks(EVAL_BATCH) {
+            total += self.loss(ids, batch, device).into_scalar().elem::<f32>() * batch.len() as f32;
         }
         total / starts.len() as f32
     }
@@ -102,12 +61,12 @@ fn learning_rate(step: usize) -> f64 {
 }
 
 fn train<B: AutodiffBackend>(
-    mut model: Model<B>,
+    mut model: Mlp<B>,
     train: &[i32],
     val: &[i32],
     device: &B::Device,
     rng: &mut StdRng,
-) -> Model<B> {
+) -> Mlp<B> {
     let mut optimizer = AdamWConfig::new().init();
     let start = Instant::now();
     for step in 0..=STEPS {
@@ -122,16 +81,11 @@ fn train<B: AutodiffBackend>(
         if step == STEPS {
             break;
         }
-        let (seq, batch, _) = model.batches();
-        let positions = match &model {
-            Model::Mlp(_) => 1,
-            Model::ResNet(_) => seq,
-        };
-        let starts: Vec<usize> = (0..batch)
-            .map(|_| rng.random_range(0..train.len() - seq))
+        let starts: Vec<usize> = (0..BATCH)
+            .map(|_| rng.random_range(0..train.len() - CONTEXT))
             .collect();
 
-        let loss = model.loss(train, &starts, positions, device); // forward
+        let loss = model.loss(train, &starts, device); // forward
         let grads = GradientsParams::from_grads(loss.backward(), &model); // backward
         model = optimizer.step(learning_rate(step), model, grads); // update
     }
@@ -140,24 +94,17 @@ fn train<B: AutodiffBackend>(
 
 /// Feed the most recent context back into the model.
 fn sample<B: Backend>(
-    model: &Model<B>,
+    model: &Mlp<B>,
     vocab: &Vocab,
     length: usize,
     device: &B::Device,
     rng: &mut StdRng,
 ) -> String {
-    let (initial, limit) = match model {
-        Model::Mlp(_) => (MLP_CONTEXT, MLP_CONTEXT),
-        Model::ResNet(_) => (1, resnet::CONTEXT),
-    };
-    let mut ids = vocab.encode(&"\n".repeat(initial));
+    let mut context = vocab.encode(&"\n".repeat(CONTEXT));
     let mut text = String::new();
     for _ in 0..length {
-        let context = &ids[ids.len().saturating_sub(limit)..];
-        let x = Tensor::<B, 1, Int>::from_ints(context, device).reshape([1, context.len()]);
-        let scores = model.forward(x);
-        let last = scores.dims()[1] - 1;
-        let logits = scores.narrow(1, last, 1).flatten::<1>(0, 2);
+        let x = Tensor::<B, 1, Int>::from_ints(context.as_slice(), device).reshape([1, CONTEXT]);
+        let logits = model.forward(x).flatten::<1>(0, 1);
         let probs: Vec<f32> = activation::softmax(logits, 0)
             .into_data()
             .iter::<f32>()
@@ -173,7 +120,8 @@ fn sample<B: Backend>(
             })
             .unwrap_or(0);
         text.push(vocab.chars[next]);
-        ids.push(next as i32);
+        context.rotate_left(1);
+        context[CONTEXT - 1] = next as i32;
     }
     text
 }
@@ -184,11 +132,8 @@ pub fn run(name: &str, data: &Dataset, rng: &mut StdRng) {
     let device = Default::default();
     TrainGpu::seed(&device, crate::SEED);
     let size = vocab.chars.len();
-    let model: Model<TrainGpu> = match name {
-        "mlp" => Model::Mlp(Mlp::new(size, MLP_CONTEXT, &device)),
-        "resnet" => Model::ResNet(ResNet::new(size, &device)),
-        _ => unreachable!(),
-    };
+    let residual = name == "resnet";
+    let model = Mlp::<TrainGpu>::new(size, CONTEXT, residual, &device);
     println!("{} parameters", model.num_params());
 
     let model = train(model, train_ids, val_ids, &device, rng).valid();
@@ -205,11 +150,8 @@ fn both_models_train_evaluate_and_sample() {
     let vocab = Vocab::new("ab\n");
     let ids = vocab.encode(&"ab\n".repeat(100));
     let device = Default::default();
-    let models: [Model<TrainGpu>; 2] = [
-        Model::Mlp(Mlp::new(3, MLP_CONTEXT, &device)),
-        Model::ResNet(ResNet::new(3, &device)),
-    ];
-    for model in models {
+    for residual in [false, true] {
+        let model = Mlp::<TrainGpu>::new(3, CONTEXT, residual, &device);
         let model = train(model, &ids, &ids, &device, &mut rng).valid();
         assert!(model.text_loss(&ids, &device).is_finite());
         assert_eq!(sample(&model, &vocab, 4, &device, &mut rng).len(), 4);
