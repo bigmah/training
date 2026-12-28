@@ -1,5 +1,4 @@
-//! A small recurrent network (minGRU, Feng et al. 2024) on Tiny Shakespeare.
-//! Instead of a fixed window it carries a memory along the text, one per layer.
+//! A causal character-level ResNet on Tiny Shakespeare.
 
 use burn::{
     backend::{Autodiff, Metal},
@@ -19,7 +18,7 @@ type Gpu = Metal; // wgpu, compiling its shaders to Metal's language
 type TrainGpu = Autodiff<Gpu>; // the same backend, also recording gradients
 
 const SEQ: usize = 128; // characters per training sequence; every one is predicted
-const HIDDEN: usize = 96; // width of the character vectors and of each memory
+const HIDDEN: usize = 96; // width of the character vectors
 const LAYERS: usize = 6;
 const BATCH: usize = 32;
 const EVAL_BATCH: usize = 64;
@@ -65,63 +64,27 @@ fn sequences<B: Backend>(
     (gather(0), gather(1))
 }
 
-/// A memory that is updated once per character:
-///
-///   gate   = sigmoid(linear(x))      how much to overwrite, 0 to 1
-///   memory = (1 - gate) * memory + gate * candidate(x)
-#[derive(Module, Debug)]
-struct MinGru<B: Backend> {
-    gate: Linear<B>,
-    candidate: Linear<B>,
-}
-
-impl<B: Backend> MinGru<B> {
-    /// Takes [batch, seq, HIDDEN] and the memory so far, [batch, HIDDEN].
-    /// Returns the memory after every character, [batch, seq, HIDDEN].
-    fn forward(&self, x: Tensor<B, 3>, memory: Tensor<B, 2>) -> Tensor<B, 3> {
-        let gate = activation::sigmoid(self.gate.forward(x.clone()));
-        let write = gate.clone() * self.candidate.forward(x);
-        let keep = -gate + 1.0;
-
-        // Treat the starting memory as something written just before the first character.
-        let memory = memory.unsqueeze_dim::<3>(1);
-        let write = Tensor::cat(vec![memory.clone(), write], 1);
-        let keep = Tensor::cat(vec![memory.zeros_like(), keep], 1);
-        let seq = write.dims()[1];
-        scan(keep, write).narrow(1, 1, seq - 1)
-    }
-}
-
-/// Computes memory[t] = keep[t] * memory[t - 1] + write[t] for every t at once.
-///
-/// Two updates in a row are themselves one update, so each pass merges every update
-/// with the one `shift` places before it. The span covered doubles: 1, 2, 4, 8...
-fn scan<B: Backend>(mut keep: Tensor<B, 3>, mut write: Tensor<B, 3>) -> Tensor<B, 3> {
-    let [_, seq, _] = keep.dims();
-    let mut shift = 1;
-    while shift < seq {
-        // Nothing comes before the start: keep everything, write nothing.
-        let start = keep.clone().narrow(1, 0, shift);
-        let earlier_keep = Tensor::cat(
-            vec![start.ones_like(), keep.clone().narrow(1, 0, seq - shift)],
-            1,
-        );
-        let earlier_write = Tensor::cat(
-            vec![start.zeros_like(), write.clone().narrow(1, 0, seq - shift)],
-            1,
-        );
-        write = keep.clone() * earlier_write + write;
-        keep = keep * earlier_keep;
-        shift *= 2;
-    }
-    write
-}
-
 #[derive(Module, Debug)]
 struct Block<B: Backend> {
     norm: LayerNorm<B>,
-    gru: MinGru<B>,
+    mix: Linear<B>,
     output: Linear<B>,
+}
+
+impl<B: Backend> Block<B> {
+    fn forward(&self, x: Tensor<B, 3>, delay: usize) -> Tensor<B, 3> {
+        let [batch, seq, width] = x.dims();
+        let h = self.norm.forward(x.clone());
+        // A two-tap causal convolution: mix each position with an earlier one.
+        let padding = Tensor::zeros([batch, delay.min(seq), width], &h.device());
+        let past = if delay >= seq {
+            padding
+        } else {
+            Tensor::cat(vec![padding, h.clone().narrow(1, 0, seq - delay)], 1)
+        };
+        let hidden = self.mix.forward(Tensor::cat(vec![past, h], 2));
+        x + self.output.forward(activation::relu(hidden))
+    }
 }
 
 #[derive(Module, Debug)]
@@ -139,10 +102,7 @@ impl<B: Backend> Model<B> {
         let blocks = (0..LAYERS)
             .map(|_| Block {
                 norm: norm(),
-                gru: MinGru {
-                    gate: linear(HIDDEN),
-                    candidate: linear(HIDDEN),
-                },
+                mix: LinearConfig::new(2 * HIDDEN, HIDDEN).init(device),
                 output: linear(HIDDEN),
             })
             .collect();
@@ -154,49 +114,36 @@ impl<B: Backend> Model<B> {
         }
     }
 
-    fn empty_memories(batch: usize, device: &B::Device) -> Vec<Tensor<B, 2>> {
-        vec![Tensor::zeros([batch, HIDDEN], device); LAYERS]
-    }
-
-    /// Returns scores for the character after each position, and updates the memories.
-    fn forward(&self, x: Tensor<B, 2, Int>, memories: &mut [Tensor<B, 2>]) -> Tensor<B, 3> {
-        let [_, seq] = x.dims();
-        let mut x = self.embedding.forward(x); // [batch, seq, HIDDEN]
-        for (block, memory) in self.blocks.iter().zip(memories) {
-            let states = block
-                .gru
-                .forward(block.norm.forward(x.clone()), memory.clone());
-            *memory = states.clone().narrow(1, seq - 1, 1).squeeze_dim(1);
-            x = x + block.output.forward(states); // residual: add to x, don't replace it
+    fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let mut x = self.embedding.forward(x);
+        // Doubling the delay gives six blocks a 64-character context.
+        for (i, block) in self.blocks.iter().enumerate() {
+            x = block.forward(x, 1 << i);
         }
-        self.output.forward(self.norm.forward(x)) // [batch, seq, vocab]
+        self.output.forward(self.norm.forward(x))
     }
 
-    fn loss(
-        &self,
-        x: Tensor<B, 2, Int>,
-        y: Tensor<B, 2, Int>,
-        memories: &mut [Tensor<B, 2>],
-    ) -> Tensor<B, 1> {
-        let logits = self.forward(x, memories);
+    fn loss(&self, x: Tensor<B, 2, Int>, y: Tensor<B, 2, Int>) -> Tensor<B, 1> {
+        let logits = self.forward(x);
         CrossEntropyLossConfig::new()
             .init(&logits.device())
             .forward(logits.flatten::<2>(0, 1), y.flatten::<1>(0, 1))
     }
 
-    /// The average loss over a whole text. The text is cut into EVAL_BATCH long pieces that
-    /// are read side by side, each carrying its memories from one sequence to the next.
+    /// Score the second half of overlapping windows after warming up the context.
     fn text_loss(&self, ids: &[i32], device: &B::Device) -> f32 {
-        let piece = (ids.len() - 1) / EVAL_BATCH;
-        let mut memories = Self::empty_memories(EVAL_BATCH, device);
-        let (mut total, mut count) = (0.0, 0);
-        for offset in (0..=piece - SEQ).step_by(SEQ) {
-            let starts: Vec<usize> = (0..EVAL_BATCH).map(|i| i * piece + offset).collect();
-            let (x, y) = sequences(ids, &starts, device);
-            total += self.loss(x, y, &mut memories).into_scalar().elem::<f32>();
-            count += 1;
+        let stride = SEQ / 2;
+        let starts: Vec<_> = (0..ids.len() - SEQ).step_by(stride).collect();
+        let loss = CrossEntropyLossConfig::new().init(device);
+        let mut total = 0.0;
+        for batch in starts.chunks(EVAL_BATCH) {
+            let (x, y) = sequences(ids, batch, device);
+            let logits = self.forward(x).narrow(1, stride, stride);
+            let targets = y.narrow(1, stride, stride);
+            let mean = loss.forward(logits.flatten::<2>(0, 1), targets.flatten::<1>(0, 1));
+            total += mean.into_scalar().elem::<f32>() * batch.len() as f32;
         }
-        total / count as f32
+        total / starts.len() as f32
     }
 }
 
@@ -231,16 +178,14 @@ fn train<B: AutodiffBackend>(
             .map(|_| rng.random_range(0..train.len() - SEQ))
             .collect();
         let (x, y) = sequences(train, &starts, device);
-        let mut memories = Model::empty_memories(BATCH, device);
-        let loss = model.loss(x, y, &mut memories); // forward
+        let loss = model.loss(x, y); // forward
         let grads = GradientsParams::from_grads(loss.backward(), &model); // backward
         model = optimizer.step(learning_rate(step), model, grads); // update
     }
     model
 }
 
-/// Writes `length` characters, feeding each choice back in. Only the newest character
-/// goes in each time: everything before it is in the memories.
+/// Feed the most recent context back into the model.
 fn sample<B: Backend>(
     model: &Model<B>,
     vocab: &Vocab,
@@ -248,12 +193,15 @@ fn sample<B: Backend>(
     device: &B::Device,
     rng: &mut StdRng,
 ) -> String {
-    let mut memories = Model::<B>::empty_memories(1, device);
-    let mut last = vocab.encode("\n")[0];
+    let mut ids = vocab.encode("\n");
     let mut text = String::new();
     for _ in 0..length {
-        let x = Tensor::<B, 2, Int>::from_ints([[last]], device);
-        let logits = model.forward(x, &mut memories).flatten::<1>(0, 2);
+        let context = &ids[ids.len().saturating_sub(1 << LAYERS)..];
+        let x = Tensor::<B, 1, Int>::from_ints(context, device).reshape([1, context.len()]);
+        let logits = model
+            .forward(x)
+            .narrow(1, context.len() - 1, 1)
+            .flatten::<1>(0, 2);
         let probs: Vec<f32> = activation::softmax(logits, 0)
             .into_data()
             .iter::<f32>()
@@ -269,7 +217,7 @@ fn sample<B: Backend>(
             })
             .unwrap_or(0);
         text.push(vocab.chars[next]);
-        last = next as i32;
+        ids.push(next as i32);
     }
     text
 }
@@ -302,32 +250,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::Distribution;
 
-    /// The all-at-once scan must match updating the memory one character at a time.
     #[test]
-    fn scan_matches_the_loop() {
+    fn future_characters_do_not_change_prefix_scores() {
         let device = Default::default();
-        let gru = MinGru::<Gpu> {
-            gate: LinearConfig::new(HIDDEN, HIDDEN).init(&device),
-            candidate: LinearConfig::new(HIDDEN, HIDDEN).init(&device),
+        let model = Model::<Gpu>::new(4, &device);
+        let scores = |ids: &[i32]| {
+            model.forward(Tensor::<Gpu, 1, Int>::from_ints(ids, &device).reshape([1, ids.len()]))
         };
-        for seq in [1, 2, 7, 128] {
-            let x = Tensor::<Gpu, 3>::random([2, seq, HIDDEN], Distribution::Default, &device);
-            let start = Tensor::<Gpu, 2>::random([2, HIDDEN], Distribution::Default, &device);
-
-            let mut memory = start.clone().unsqueeze_dim::<3>(1);
-            let mut steps = Vec::new();
-            for t in 0..seq {
-                let x = x.clone().narrow(1, t, 1);
-                let gate = activation::sigmoid(gru.gate.forward(x.clone()));
-                memory = (-gate.clone() + 1.0) * memory + gate * gru.candidate.forward(x);
-                steps.push(memory.clone());
-            }
-
-            let expected = Tensor::cat(steps, 1);
-            let error = (gru.forward(x, start) - expected).abs().max().into_scalar();
-            assert!(error < 1e-4, "seq {seq}: off by {error}");
-        }
+        let prefix = scores(&[0, 1, 2]);
+        let full = scores(&[0, 1, 2, 3, 0]);
+        assert_eq!(full.dims(), [1, 5, 4]);
+        let error = (prefix - full.narrow(1, 0, 3)).abs().max().into_scalar();
+        assert!(error < 1e-4, "prefix changed by {error}");
     }
 }
