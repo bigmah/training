@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["torch", "transformers[torch]", "numpy"]
 # ///
-"""A small GPT-2 from Hugging Face Transformers, as a baseline for src/bin/resnet.rs.
+"""A small GPT-2 from Hugging Face Transformers, as a baseline for src/resnet.rs.
 
 Same text, split, sequence length, batch size and number of steps, and random weights
 to start from (nothing pretrained). Run it with: uv run baseline.py
