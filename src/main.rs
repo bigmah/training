@@ -1,13 +1,14 @@
 //! Run with cargo run --release -- <model> <dataset>.
 mod dataset;
 mod mlp;
+mod rnn;
 mod train;
 
 use dataset::Dataset;
 use rand::{SeedableRng, rngs::StdRng};
 
 const SEED: u64 = 42;
-const USAGE: &str = "Usage: cargo run --release -- <mlp|resnet> <names|shakespeare>
+const USAGE: &str = "Usage: cargo run --release -- <mlp|resnet|rnn> <names|shakespeare>
 Default: mlp names";
 
 fn main() -> std::io::Result<()> {
@@ -19,7 +20,7 @@ fn main() -> std::io::Result<()> {
             return Ok(());
         }
         [m, d]
-            if matches!(m.as_str(), "mlp" | "resnet")
+            if matches!(m.as_str(), "mlp" | "resnet" | "rnn")
                 && matches!(d.as_str(), "names" | "shakespeare") =>
         {
             (m.as_str(), d.as_str())

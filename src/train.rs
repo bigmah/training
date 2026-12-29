@@ -1,6 +1,7 @@
 use crate::{
     dataset::{Dataset, Vocab},
     mlp::Mlp,
+    rnn::Rnn,
 };
 use burn::{
     backend::{Autodiff, Metal},
@@ -27,7 +28,28 @@ const CONTEXT: usize = 8;
 const BATCH: usize = 512;
 const EVAL_BATCH: usize = 16_384;
 
-impl<B: Backend> Mlp<B> {
+#[derive(Module, Debug)]
+enum Model<B: Backend> {
+    Mlp(Mlp<B>),
+    Rnn(Rnn<B>),
+}
+
+impl<B: Backend> Model<B> {
+    fn new(name: &str, vocab: usize, device: &B::Device) -> Self {
+        match name {
+            "rnn" => Self::Rnn(Rnn::new(vocab, device)),
+            "mlp" | "resnet" => Self::Mlp(Mlp::new(vocab, CONTEXT, name == "resnet", device)),
+            _ => unreachable!(),
+        }
+    }
+
+    fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 2> {
+        match self {
+            Self::Mlp(model) => model.forward(x),
+            Self::Rnn(model) => model.forward(x),
+        }
+    }
+
     fn loss(&self, ids: &[i32], starts: &[usize], device: &B::Device) -> Tensor<B, 1> {
         // Each window predicts the single character immediately after it.
         let mut inputs = Vec::with_capacity(starts.len() * CONTEXT);
@@ -61,12 +83,12 @@ fn learning_rate(step: usize) -> f64 {
 }
 
 fn train<B: AutodiffBackend>(
-    mut model: Mlp<B>,
+    mut model: Model<B>,
     train: &[i32],
     val: &[i32],
     device: &B::Device,
     rng: &mut StdRng,
-) -> Mlp<B> {
+) -> Model<B> {
     let mut optimizer = AdamWConfig::new().init();
     let start = Instant::now();
     for step in 0..=STEPS {
@@ -94,7 +116,7 @@ fn train<B: AutodiffBackend>(
 
 /// Feed the most recent context back into the model.
 fn sample<B: Backend>(
-    model: &Mlp<B>,
+    model: &Model<B>,
     vocab: &Vocab,
     length: usize,
     device: &B::Device,
@@ -132,8 +154,7 @@ pub fn run(name: &str, data: &Dataset, rng: &mut StdRng) {
     let device = Default::default();
     TrainGpu::seed(&device, crate::SEED);
     let size = vocab.chars.len();
-    let residual = name == "resnet";
-    let model = Mlp::<TrainGpu>::new(size, CONTEXT, residual, &device);
+    let model = Model::<TrainGpu>::new(name, size, &device);
     println!("{} parameters", model.num_params());
 
     let model = train(model, train_ids, val_ids, &device, rng).valid();
@@ -144,14 +165,14 @@ pub fn run(name: &str, data: &Dataset, rng: &mut StdRng) {
 }
 
 #[test]
-fn both_models_train_evaluate_and_sample() {
+fn all_models_train_evaluate_and_sample() {
     use rand::SeedableRng;
     let mut rng = StdRng::seed_from_u64(crate::SEED);
     let vocab = Vocab::new("ab\n");
     let ids = vocab.encode(&"ab\n".repeat(100));
     let device = Default::default();
-    for residual in [false, true] {
-        let model = Mlp::<TrainGpu>::new(3, CONTEXT, residual, &device);
+    for name in ["mlp", "resnet", "rnn"] {
+        let model = Model::<TrainGpu>::new(name, 3, &device);
         let model = train(model, &ids, &ids, &device, &mut rng).valid();
         assert!(model.text_loss(&ids, &device).is_finite());
         assert_eq!(sample(&model, &vocab, 4, &device, &mut rng).len(), 4);
