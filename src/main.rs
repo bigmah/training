@@ -1,7 +1,6 @@
 //! Run with cargo run --release -- <model> <dataset>.
 mod dataset;
-mod mlp;
-mod rnn;
+mod models;
 mod train;
 
 use dataset::Dataset;

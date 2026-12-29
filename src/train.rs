@@ -1,7 +1,6 @@
 use crate::{
     dataset::{Dataset, Vocab},
-    mlp::Mlp,
-    rnn::Rnn,
+    models::{mlp::Mlp, resnet::ResNet, rnn::Rnn},
 };
 use burn::{
     backend::{Autodiff, Metal},
@@ -31,14 +30,16 @@ const EVAL_BATCH: usize = 16_384;
 #[derive(Module, Debug)]
 enum Model<B: Backend> {
     Mlp(Mlp<B>),
+    ResNet(ResNet<B>),
     Rnn(Rnn<B>),
 }
 
 impl<B: Backend> Model<B> {
     fn new(name: &str, vocab: usize, device: &B::Device) -> Self {
         match name {
+            "mlp" => Self::Mlp(Mlp::new(vocab, CONTEXT, device)),
+            "resnet" => Self::ResNet(ResNet::new(vocab, CONTEXT, device)),
             "rnn" => Self::Rnn(Rnn::new(vocab, device)),
-            "mlp" | "resnet" => Self::Mlp(Mlp::new(vocab, CONTEXT, name == "resnet", device)),
             _ => unreachable!(),
         }
     }
@@ -46,6 +47,7 @@ impl<B: Backend> Model<B> {
     fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         match self {
             Self::Mlp(model) => model.forward(x),
+            Self::ResNet(model) => model.forward(x),
             Self::Rnn(model) => model.forward(x),
         }
     }

@@ -1,4 +1,4 @@
-//! Character-level MLP shared by the names and Shakespeare trainers.
+//! Character-level residual MLP.
 
 use burn::{
     nn::{Embedding, EmbeddingConfig, Linear, LinearConfig},
@@ -10,21 +10,19 @@ const HIDDEN: usize = 200;
 const LAYERS: usize = 2; // how many hidden layers
 
 #[derive(Module, Debug)]
-pub(crate) struct Mlp<B: Backend> {
-    residual: bool,
+pub(crate) struct ResNet<B: Backend> {
     embedding: Embedding<B>,
     hidden: Vec<Linear<B>>,
     output: Linear<B>,
 }
 
-impl<B: Backend> Mlp<B> {
-    pub(crate) fn new(vocab: usize, context: usize, residual: bool, device: &B::Device) -> Self {
+impl<B: Backend> ResNet<B> {
+    pub(crate) fn new(vocab: usize, context: usize, device: &B::Device) -> Self {
         let mut hidden = vec![LinearConfig::new(context * EMBED, HIDDEN).init(device)];
         for _ in 1..LAYERS {
             hidden.push(LinearConfig::new(HIDDEN, HIDDEN).init(device));
         }
         Self {
-            residual,
             embedding: EmbeddingConfig::new(vocab, EMBED).init(device),
             hidden,
             output: LinearConfig::new(HIDDEN, vocab).init(device),
@@ -39,7 +37,7 @@ impl<B: Backend> Mlp<B> {
         let mut x = self.hidden[0].forward(flat).tanh();
         for layer in &self.hidden[1..] {
             let update = layer.forward(x.clone()).tanh();
-            x = if self.residual { x + update } else { update };
+            x = x + update;
         }
         self.output.forward(x) // [batch, vocab]
     }
