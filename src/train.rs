@@ -1,7 +1,7 @@
 use crate::{
     dataset::{Dataset, Vocab},
     models::{
-        attention::Attention, mlp::Mlp, multi_head::MultiHead, resnet::ResNet, rnn::Rnn,
+        attention::Attention, mlp::Mlp, moe::Moe, multi_head::MultiHead, resnet::ResNet, rnn::Rnn,
         sparse::SparseAttention, transformer::Transformer,
     },
 };
@@ -35,6 +35,7 @@ enum Model<B: Backend> {
     Attention(Attention<B>),
     MultiHead(MultiHead<B>),
     SparseAttention(SparseAttention<B>),
+    Moe(Moe<B>),
     Mlp(Mlp<B>),
     ResNet(ResNet<B>),
     Rnn(Rnn<B>),
@@ -47,6 +48,7 @@ impl<B: Backend> Model<B> {
             "attention" => Self::Attention(Attention::new(vocab, CONTEXT, device)),
             "multi_head" => Self::MultiHead(MultiHead::new(vocab, CONTEXT, device)),
             "sparse" => Self::SparseAttention(SparseAttention::new(vocab, CONTEXT, device)),
+            "moe" => Self::Moe(Moe::new(vocab, CONTEXT, device)),
             "mlp" => Self::Mlp(Mlp::new(vocab, CONTEXT, device)),
             "resnet" => Self::ResNet(ResNet::new(vocab, CONTEXT, device)),
             "rnn" => Self::Rnn(Rnn::new(vocab, device)),
@@ -60,6 +62,7 @@ impl<B: Backend> Model<B> {
             Self::Attention(model) => model.forward(x),
             Self::MultiHead(model) => model.forward(x),
             Self::SparseAttention(model) => model.forward(x),
+            Self::Moe(model) => model.forward(x),
             Self::Mlp(model) => model.forward(x),
             Self::ResNet(model) => model.forward(x),
             Self::Transformer(model) => model.forward(x),
@@ -190,6 +193,7 @@ fn all_models_train_evaluate_and_sample() {
     let device = Default::default();
     for name in [
         "attention",
+        "moe",
         "sparse",
         "multi_head",
         "mlp",
