@@ -7,7 +7,8 @@ use dataset::Dataset;
 use rand::{SeedableRng, rngs::StdRng};
 
 const SEED: u64 = 42;
-const USAGE: &str = "Usage: cargo run --release -- <mlp|attention|resnet|rnn> <names|shakespeare>
+const USAGE: &str =
+    "Usage: cargo run --release -- <mlp|attention|resnet|rnn|transformer> <names|shakespeare>
 Default: mlp names";
 
 fn main() -> std::io::Result<()> {
@@ -19,8 +20,10 @@ fn main() -> std::io::Result<()> {
             return Ok(());
         }
         [m, d]
-            if matches!(m.as_str(), "mlp" | "attention" | "resnet" | "rnn")
-                && matches!(d.as_str(), "names" | "shakespeare") =>
+            if matches!(
+                m.as_str(),
+                "mlp" | "attention" | "resnet" | "rnn" | "transformer"
+            ) && matches!(d.as_str(), "names" | "shakespeare") =>
         {
             (m.as_str(), d.as_str())
         }

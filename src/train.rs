@@ -1,6 +1,6 @@
 use crate::{
     dataset::{Dataset, Vocab},
-    models::{attention::Attention, mlp::Mlp, resnet::ResNet, rnn::Rnn},
+    models::{attention::Attention, mlp::Mlp, resnet::ResNet, rnn::Rnn, transformer::Transformer},
 };
 use burn::{
     backend::{Autodiff, Metal},
@@ -33,6 +33,7 @@ enum Model<B: Backend> {
     Mlp(Mlp<B>),
     ResNet(ResNet<B>),
     Rnn(Rnn<B>),
+    Transformer(Transformer<B>),
 }
 
 impl<B: Backend> Model<B> {
@@ -42,6 +43,7 @@ impl<B: Backend> Model<B> {
             "mlp" => Self::Mlp(Mlp::new(vocab, CONTEXT, device)),
             "resnet" => Self::ResNet(ResNet::new(vocab, CONTEXT, device)),
             "rnn" => Self::Rnn(Rnn::new(vocab, device)),
+            "transformer" => Self::Transformer(Transformer::new(vocab, CONTEXT, device)),
             _ => unreachable!(),
         }
     }
@@ -51,6 +53,7 @@ impl<B: Backend> Model<B> {
             Self::Attention(model) => model.forward(x),
             Self::Mlp(model) => model.forward(x),
             Self::ResNet(model) => model.forward(x),
+            Self::Transformer(model) => model.forward(x),
             Self::Rnn(model) => model.forward(x),
         }
     }
@@ -176,7 +179,7 @@ fn all_models_train_evaluate_and_sample() {
     let vocab = Vocab::new("ab\n");
     let ids = vocab.encode(&"ab\n".repeat(100));
     let device = Default::default();
-    for name in ["attention", "mlp", "resnet", "rnn"] {
+    for name in ["attention", "mlp", "resnet", "rnn", "transformer"] {
         let model = Model::<TrainGpu>::new(name, 3, &device);
         let model = train(model, &ids, &ids, &device, &mut rng).valid();
         assert!(model.text_loss(&ids, &device).is_finite());
