@@ -2,7 +2,7 @@ use crate::{
     dataset::{Dataset, Vocab},
     models::{
         attention::Attention, mlp::Mlp, multi_head::MultiHead, resnet::ResNet, rnn::Rnn,
-        transformer::Transformer,
+        sparse::SparseAttention, transformer::Transformer,
     },
 };
 use burn::{
@@ -34,6 +34,7 @@ const EVAL_BATCH: usize = 16_384;
 enum Model<B: Backend> {
     Attention(Attention<B>),
     MultiHead(MultiHead<B>),
+    SparseAttention(SparseAttention<B>),
     Mlp(Mlp<B>),
     ResNet(ResNet<B>),
     Rnn(Rnn<B>),
@@ -45,6 +46,7 @@ impl<B: Backend> Model<B> {
         match name {
             "attention" => Self::Attention(Attention::new(vocab, CONTEXT, device)),
             "multi_head" => Self::MultiHead(MultiHead::new(vocab, CONTEXT, device)),
+            "sparse" => Self::SparseAttention(SparseAttention::new(vocab, CONTEXT, device)),
             "mlp" => Self::Mlp(Mlp::new(vocab, CONTEXT, device)),
             "resnet" => Self::ResNet(ResNet::new(vocab, CONTEXT, device)),
             "rnn" => Self::Rnn(Rnn::new(vocab, device)),
@@ -57,6 +59,7 @@ impl<B: Backend> Model<B> {
         match self {
             Self::Attention(model) => model.forward(x),
             Self::MultiHead(model) => model.forward(x),
+            Self::SparseAttention(model) => model.forward(x),
             Self::Mlp(model) => model.forward(x),
             Self::ResNet(model) => model.forward(x),
             Self::Transformer(model) => model.forward(x),
@@ -187,6 +190,7 @@ fn all_models_train_evaluate_and_sample() {
     let device = Default::default();
     for name in [
         "attention",
+        "sparse",
         "multi_head",
         "mlp",
         "resnet",
