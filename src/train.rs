@@ -1,6 +1,9 @@
 use crate::{
     dataset::{Dataset, Vocab},
-    models::{attention::Attention, mlp::Mlp, resnet::ResNet, rnn::Rnn, transformer::Transformer},
+    models::{
+        attention::Attention, mlp::Mlp, multi_head::MultiHead, resnet::ResNet, rnn::Rnn,
+        transformer::Transformer,
+    },
 };
 use burn::{
     backend::{Autodiff, Metal},
@@ -30,6 +33,7 @@ const EVAL_BATCH: usize = 16_384;
 #[derive(Module, Debug)]
 enum Model<B: Backend> {
     Attention(Attention<B>),
+    MultiHead(MultiHead<B>),
     Mlp(Mlp<B>),
     ResNet(ResNet<B>),
     Rnn(Rnn<B>),
@@ -40,6 +44,7 @@ impl<B: Backend> Model<B> {
     fn new(name: &str, vocab: usize, device: &B::Device) -> Self {
         match name {
             "attention" => Self::Attention(Attention::new(vocab, CONTEXT, device)),
+            "multi_head" => Self::MultiHead(MultiHead::new(vocab, CONTEXT, device)),
             "mlp" => Self::Mlp(Mlp::new(vocab, CONTEXT, device)),
             "resnet" => Self::ResNet(ResNet::new(vocab, CONTEXT, device)),
             "rnn" => Self::Rnn(Rnn::new(vocab, device)),
@@ -51,6 +56,7 @@ impl<B: Backend> Model<B> {
     fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         match self {
             Self::Attention(model) => model.forward(x),
+            Self::MultiHead(model) => model.forward(x),
             Self::Mlp(model) => model.forward(x),
             Self::ResNet(model) => model.forward(x),
             Self::Transformer(model) => model.forward(x),
@@ -179,7 +185,14 @@ fn all_models_train_evaluate_and_sample() {
     let vocab = Vocab::new("ab\n");
     let ids = vocab.encode(&"ab\n".repeat(100));
     let device = Default::default();
-    for name in ["attention", "mlp", "resnet", "rnn", "transformer"] {
+    for name in [
+        "attention",
+        "multi_head",
+        "mlp",
+        "resnet",
+        "rnn",
+        "transformer",
+    ] {
         let model = Model::<TrainGpu>::new(name, 3, &device);
         let model = train(model, &ids, &ids, &device, &mut rng).valid();
         assert!(model.text_loss(&ids, &device).is_finite());
