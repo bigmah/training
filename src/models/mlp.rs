@@ -5,13 +5,13 @@ use burn::{
     prelude::*,
 };
 
-const EMBED: usize = 10; // numbers used to describe one character
+pub(super) const EMBED: usize = 10; // numbers used to describe one character
 const HIDDEN: usize = 200;
 const LAYERS: usize = 2; // how many hidden layers
 
 #[derive(Module, Debug)]
 pub(crate) struct Mlp<B: Backend> {
-    embedding: Embedding<B>,
+    pub(super) embedding: Embedding<B>,
     hidden: Vec<Linear<B>>,
     output: Linear<B>,
 }
@@ -32,8 +32,11 @@ impl<B: Backend> Mlp<B> {
     /// Returns one unnormalised score (logit) per possible next character.
     pub(crate) fn forward(&self, x: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         let x = self.embedding.forward(x); // [batch, context, EMBED]
-        let flat = x.flatten::<2>(1, 2);
-        let mut x = flat;
+        self.forward_embedded(x)
+    }
+
+    pub(super) fn forward_embedded(&self, x: Tensor<B, 3>) -> Tensor<B, 2> {
+        let mut x = x.flatten::<2>(1, 2);
         for layer in &self.hidden {
             x = layer.forward(x).tanh();
         }
