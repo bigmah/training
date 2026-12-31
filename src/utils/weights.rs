@@ -13,8 +13,17 @@ use std::{
 const DIR: &str = "weights";
 
 /// Where the weights of a model trained on a dataset are kept.
-pub(crate) fn path(model: &str, dataset: &str) -> PathBuf {
-    Path::new(DIR).join(format!("{model}-{dataset}.safetensors"))
+pub(crate) fn path(model: &str, dataset: &str, tokenizer: &str) -> PathBuf {
+    let name = match tokenizer {
+        "chars" => format!("{model}-{dataset}"),
+        _ => format!("{model}-{dataset}-{tokenizer}"),
+    };
+    Path::new(DIR).join(format!("{name}.safetensors"))
+}
+
+/// Where a tokenizer trained on a dataset is kept, beside the weights that need it.
+pub(crate) fn tokenizer_path(dataset: &str, tokenizer: &str) -> PathBuf {
+    Path::new(DIR).join(format!("{dataset}-{tokenizer}.json"))
 }
 
 /// Writes the weights, replacing any already at `path`.

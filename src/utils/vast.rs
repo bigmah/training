@@ -143,7 +143,7 @@ pub(crate) fn up(max_price: f64) -> Result<()> {
         down(id).map_err(|down| format!("{e}; and {id} IS STILL BILLING: {down}"))?;
         return Err(e);
     }
-    println!("Ready: vast train {id} <model> <dataset>");
+    println!("Ready: vast train {id} <model> <dataset> [tokenizer]");
     Ok(())
 }
 
@@ -183,7 +183,7 @@ fn prepare(id: u64, key: &str) -> Result<()> {
 }
 
 /// Copies this project to the machine, trains there, and pulls the weights back.
-pub(crate) fn train(id: u64, model: &str, dataset: &str) -> Result<()> {
+pub(crate) fn train(id: u64, model: &str, dataset: &str, tokenizer: &str) -> Result<()> {
     let (host, port) = endpoint(&instance(id)?).ok_or("the instance has no ssh port yet")?;
     let remote = format!("root@{host}:{PROJECT}");
     run(Command::new("rsync").args([
@@ -203,7 +203,7 @@ pub(crate) fn train(id: u64, model: &str, dataset: &str) -> Result<()> {
         port,
         &format!(
             "export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
-            cd {PROJECT} && cargo run --release -- {model} {dataset}"
+            cd {PROJECT} && cargo run --release -- {model} {dataset} {tokenizer}"
         ),
     )?;
     weights::pull(&remote, port)?;

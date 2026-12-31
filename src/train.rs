@@ -1,9 +1,10 @@
 use crate::{
-    dataset::{Dataset, Vocab},
+    dataset::Dataset,
     models::{
         attention::Attention, mlp::Mlp, moe::Moe, multi_head::MultiHead, resnet::ResNet, rnn::Rnn,
         sparse::SparseAttention, transformer::Transformer,
     },
+    tokenizer::Tokenizer,
     utils::weights,
 };
 use burn::{
@@ -153,13 +154,13 @@ fn train<B: AutodiffBackend>(
 /// Feed the most recent context back into the model.
 fn sample<B: Backend>(
     model: &Model<B>,
-    vocab: &Vocab,
+    tokenizer: &Tokenizer,
     length: usize,
     device: &B::Device,
     rng: &mut StdRng,
 ) -> String {
-    let mut context = vocab.encode(&"\n".repeat(CONTEXT));
-    let mut text = String::new();
+    let mut context = vec![tokenizer.encode("\n")[0]; CONTEXT];
+    let mut ids = Vec::with_capacity(length);
     for _ in 0..length {
         let x = Tensor::<B, 1, Int>::from_ints(context.as_slice(), device).reshape([1, CONTEXT]);
         let logits = model.forward(x).flatten::<1>(0, 1);
@@ -177,11 +178,11 @@ fn sample<B: Backend>(
                 r < 0.0
             })
             .unwrap_or(0);
-        text.push(vocab.chars[next]);
+        ids.push(next as i32);
         context.rotate_left(1);
         context[CONTEXT - 1] = next as i32;
     }
-    text
+    tokenizer.decode(&ids)
 }
 
 /// Trains a new model and saves its weights to `path`.
@@ -194,7 +195,7 @@ pub fn run(
     let [train_ids, val_ids, _] = &data.sets;
     let device = Default::default();
     TrainGpu::seed(&device, crate::SEED);
-    let model = Model::<TrainGpu>::new(name, data.vocab.chars.len(), &device);
+    let model = Model::<TrainGpu>::new(name, data.tokenizer.len(), &device);
     println!("{} parameters", model.num_params());
 
     let model = train(model, train_ids, val_ids, &device, rng).valid();
@@ -212,7 +213,7 @@ pub fn run_saved(
     rng: &mut StdRng,
 ) -> Result<(), Box<dyn Error>> {
     let device = Default::default();
-    let mut model = Model::<Gpu>::new(name, data.vocab.chars.len(), &device);
+    let mut model = Model::<Gpu>::new(name, data.tokenizer.len(), &device);
     weights::load(&mut model, path)?;
     report(&model, data, &device, rng);
     Ok(())
@@ -221,17 +222,20 @@ pub fn run_saved(
 fn report<B: Backend>(model: &Model<B>, data: &Dataset, device: &B::Device, rng: &mut StdRng) {
     let [train_ids, _, test_ids] = &data.sets;
     println!("\ntrain loss {:.4}", model.text_loss(train_ids, device));
-    println!("test loss  {:.4}\n", model.text_loss(test_ids, device));
+    let test_loss = model.text_loss(test_ids, device);
+    // Tokens of different sizes give different losses; per character they compare.
+    let per_char = test_loss * test_ids.len() as f32 / data.chars[2] as f32;
+    println!("test loss  {test_loss:.4}  ({per_char:.4} per character)\n");
 
-    println!("{}", sample(model, &data.vocab, 500, device, rng));
+    println!("{}", sample(model, &data.tokenizer, 500, device, rng));
 }
 
 #[test]
 fn all_models_train_save_load_and_sample() {
     use rand::SeedableRng;
     let mut rng = StdRng::seed_from_u64(crate::SEED);
-    let vocab = Vocab::new("ab\n");
-    let ids = vocab.encode(&"ab\n".repeat(100));
+    let tokenizer = Tokenizer::chars("ab\n");
+    let ids = tokenizer.encode(&"ab\n".repeat(100));
     let device = Default::default();
     let dir = std::env::temp_dir().join(format!("makemore-weights-{}", std::process::id()));
     for name in MODELS {
@@ -239,7 +243,7 @@ fn all_models_train_save_load_and_sample() {
         let model = train(model, &ids, &ids, &device, &mut rng).valid();
         let loss = model.text_loss(&ids, &device);
         assert!(loss.is_finite());
-        assert_eq!(sample(&model, &vocab, 4, &device, &mut rng).len(), 4);
+        assert_eq!(sample(&model, &tokenizer, 4, &device, &mut rng).len(), 4);
 
         let path = dir.join(format!("{name}.safetensors"));
         weights::save(&model, &path).unwrap();
