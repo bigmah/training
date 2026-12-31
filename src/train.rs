@@ -7,7 +7,7 @@ use crate::{
     utils::weights,
 };
 use burn::{
-    backend::{Autodiff, Metal},
+    backend::Autodiff,
     module::AutodiffModule,
     nn::loss::CrossEntropyLossConfig,
     optim::{AdamWConfig, GradientsParams, Optimizer},
@@ -17,7 +17,10 @@ use burn::{
 use rand::{Rng, rngs::StdRng};
 use std::{error::Error, path::Path, time::Instant};
 
-type Gpu = Metal; // wgpu, compiling its shaders to Metal's language
+#[cfg(target_os = "macos")]
+type Gpu = burn::backend::Metal; // wgpu, compiling its shaders to Metal's language
+#[cfg(target_os = "linux")]
+type Gpu = burn::backend::Cuda; // NVIDIA GPUs
 type TrainGpu = Autodiff<Gpu>; // the same backend, also recording gradients
 
 #[cfg(not(test))]
