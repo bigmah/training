@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 burn = { version = "0.21", default-features = false, features = ["std", "autodiff", "store"] }
 rand = "0.9"
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }
 
 # The GPU backend follows the platform: Metal on a Mac, CUDA on Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
