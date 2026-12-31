@@ -4,6 +4,7 @@ use crate::{
         attention::Attention, mlp::Mlp, moe::Moe, multi_head::MultiHead, resnet::ResNet, rnn::Rnn,
         sparse::SparseAttention, transformer::Transformer,
     },
+    utils::weights,
 };
 use burn::{
     backend::{Autodiff, Metal},
@@ -14,7 +15,7 @@ use burn::{
     tensor::{activation, backend::AutodiffBackend},
 };
 use rand::{Rng, rngs::StdRng};
-use std::time::Instant;
+use std::{error::Error, path::Path, time::Instant};
 
 type Gpu = Metal; // wgpu, compiling its shaders to Metal's language
 type TrainGpu = Autodiff<Gpu>; // the same backend, also recording gradients
@@ -29,6 +30,18 @@ const MIN_LR: f64 = 1e-4;
 const CONTEXT: usize = 8;
 const BATCH: usize = 512;
 const EVAL_BATCH: usize = 16_384;
+
+/// The names `Model::new` accepts.
+pub const MODELS: [&str; 8] = [
+    "mlp",
+    "attention",
+    "moe",
+    "sparse",
+    "multi_head",
+    "resnet",
+    "rnn",
+    "transformer",
+];
 
 #[derive(Module, Debug)]
 enum Model<B: Backend> {
@@ -168,42 +181,73 @@ fn sample<B: Backend>(
     text
 }
 
-pub fn run(name: &str, data: &Dataset, rng: &mut StdRng) {
-    let vocab = &data.vocab;
-    let [train_ids, val_ids, test_ids] = &data.sets;
+/// Trains a new model and saves its weights to `path`.
+pub fn run(
+    name: &str,
+    data: &Dataset,
+    path: &Path,
+    rng: &mut StdRng,
+) -> Result<(), Box<dyn Error>> {
+    let [train_ids, val_ids, _] = &data.sets;
     let device = Default::default();
     TrainGpu::seed(&device, crate::SEED);
-    let size = vocab.chars.len();
-    let model = Model::<TrainGpu>::new(name, size, &device);
+    let model = Model::<TrainGpu>::new(name, data.vocab.chars.len(), &device);
     println!("{} parameters", model.num_params());
 
     let model = train(model, train_ids, val_ids, &device, rng).valid();
-    println!("\ntrain loss {:.4}", model.text_loss(train_ids, &device));
-    println!("test loss  {:.4}\n", model.text_loss(test_ids, &device));
+    weights::save(&model, path)?;
+    println!("\nsaved {}", path.display());
+    report(&model, data, &device, rng);
+    Ok(())
+}
 
-    println!("{}", sample(&model, vocab, 500, &device, rng));
+/// Evaluates and samples the weights saved at `path`, without training.
+pub fn run_saved(
+    name: &str,
+    data: &Dataset,
+    path: &Path,
+    rng: &mut StdRng,
+) -> Result<(), Box<dyn Error>> {
+    let device = Default::default();
+    let mut model = Model::<Gpu>::new(name, data.vocab.chars.len(), &device);
+    weights::load(&mut model, path)?;
+    report(&model, data, &device, rng);
+    Ok(())
+}
+
+fn report<B: Backend>(model: &Model<B>, data: &Dataset, device: &B::Device, rng: &mut StdRng) {
+    let [train_ids, _, test_ids] = &data.sets;
+    println!("\ntrain loss {:.4}", model.text_loss(train_ids, device));
+    println!("test loss  {:.4}\n", model.text_loss(test_ids, device));
+
+    println!("{}", sample(model, &data.vocab, 500, device, rng));
 }
 
 #[test]
-fn all_models_train_evaluate_and_sample() {
+fn all_models_train_save_load_and_sample() {
     use rand::SeedableRng;
     let mut rng = StdRng::seed_from_u64(crate::SEED);
     let vocab = Vocab::new("ab\n");
     let ids = vocab.encode(&"ab\n".repeat(100));
     let device = Default::default();
-    for name in [
-        "attention",
-        "moe",
-        "sparse",
-        "multi_head",
-        "mlp",
-        "resnet",
-        "rnn",
-        "transformer",
-    ] {
+    let dir = std::env::temp_dir().join(format!("makemore-weights-{}", std::process::id()));
+    for name in MODELS {
         let model = Model::<TrainGpu>::new(name, 3, &device);
         let model = train(model, &ids, &ids, &device, &mut rng).valid();
-        assert!(model.text_loss(&ids, &device).is_finite());
+        let loss = model.text_loss(&ids, &device);
+        assert!(loss.is_finite());
         assert_eq!(sample(&model, &vocab, 4, &device, &mut rng).len(), 4);
+
+        let path = dir.join(format!("{name}.safetensors"));
+        weights::save(&model, &path).unwrap();
+        let mut loaded = Model::<Gpu>::new(name, 3, &device);
+        assert_ne!(loaded.text_loss(&ids, &device), loss);
+        weights::load(&mut loaded, &path).unwrap();
+        assert!((loaded.text_loss(&ids, &device) - loss).abs() < 1e-5);
+
+        // Weights for another vocabulary don't fit, and say so.
+        let mut other = Model::<Gpu>::new(name, 4, &device);
+        assert!(weights::load(&mut other, &path).is_err());
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
